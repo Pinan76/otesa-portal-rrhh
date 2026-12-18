@@ -23,6 +23,7 @@ import json
 import threading
 import time
 import urllib.request
+import base64
 from datetime import datetime, date
 from pypdf import PdfReader
 from supabase import create_client, Client
@@ -228,7 +229,7 @@ def buscar_usuario_por_rfc(rfc: str, empresa_id: str) -> dict | None:
             .select("id, nombre_completo, email, area") \
             .eq("rfc_empleado", rfc) \
             .eq("empresa_id", empresa_id) \
-            .eq("estado", "ACTIVO") \
+            .ilike("estado", "ACTIVO") \
             .single() \
             .execute()
         return resp.data
@@ -257,7 +258,7 @@ def crear_recibo_supabase(empresa_id: str, usuario_id: str, datos: dict, pdf_url
     en lugar de fallar con constraint de duplicado.
     """
     try:
-        supabase.table("recibos").upsert(
+        res = supabase.table("recibos").upsert(
             {
                 "empresa_id":      empresa_id,
                 "usuario_id":      usuario_id,
@@ -272,10 +273,96 @@ def crear_recibo_supabase(empresa_id: str, usuario_id: str, datos: dict, pdf_url
             },
             on_conflict="usuario_id,semana,año"   # actualiza si ya existe
         ).execute()
-        return True, "ok"
+        rid = res.data[0].get("id") if getattr(res, "data", None) else None
+        return True, (rid or "ok")
     except Exception as e:
         msg = str(e)
         return False, msg
+
+
+# ==========================================
+# ENVÍO DEL RECIBO POR CORREO (al publicar) — PDF adjunto
+# ==========================================
+EMAIL_RE = re.compile(r"^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$", re.IGNORECASE)
+TIPO_ENVIO_PUBLICADO = "RECIBO_PUBLICADO"
+
+
+def titulo_recibo(datos: dict) -> str:
+    """Título legible según lo leído del PDF (semana, aguinaldo, vacaciones...)."""
+    tipo = datos.get("tipo_nom", "SEMANAL")
+    año  = datos.get("año", "")
+    if tipo == "AGUINALDO":
+        return f"Aguinaldo {año}"
+    if tipo == "VACACIONES":
+        return f"Vacaciones {año}"
+    if tipo == "PRIMA_VAC":
+        return f"Prima vacacional {año}"
+    return f"Semana {datos.get('semana')} de {año}"
+
+
+def registrar_envio_log(empresa_id, usuario_id, recibo_id, destinatario, tipo, estado, detalle):
+    """Bitácora. publicacion_id=None explícito: su default aleatorio rompe la FK."""
+    try:
+        supabase.table("envios_log").insert({
+            "empresa_id":     empresa_id,
+            "usuario_id":     usuario_id,
+            "recibo_id":      recibo_id if recibo_id and recibo_id != "ok" else None,
+            "publicacion_id": None,
+            "destinatario":   destinatario,
+            "tipo":           tipo,
+            "estado":         estado,
+            "detalle":        (detalle or "")[:300],
+            "intento":        1,
+        }).execute()
+    except Exception as e:
+        st.warning(f"No se pudo guardar la bitácora de envío: {e}")
+
+
+def ya_se_envio_publicado(recibo_id: str) -> bool:
+    if not recibo_id or recibo_id == "ok":
+        return False
+    try:
+        r = supabase.table("envios_log").select("id") \
+            .eq("recibo_id", recibo_id).eq("tipo", TIPO_ENVIO_PUBLICADO) \
+            .eq("estado", "EXITOSO").limit(1).execute()
+        return bool(r.data)
+    except Exception:
+        return False
+
+
+def enviar_recibo_resend(email: str, nombre: str, rfc: str, titulo: str,
+                         pdf_bytes: bytes, nombre_archivo: str) -> tuple[bool, str]:
+    resend_key = st.secrets.get("RESEND_KEY", "")
+    if not resend_key:
+        return False, "Falta RESEND_KEY en secrets"
+    texto = (
+        f"Estimado(a) {nombre},\n\n"
+        f"Ya está disponible tu recibo de nómina: {titulo}. "
+        f"Lo encuentras adjunto a este correo y también en la app OTESA Nómina.\n\n"
+        f"Recuerda firmarlo desde la app. Cuando lo firmes recibirás una copia firmada en este mismo correo.\n\n"
+        f"Atentamente,\nRecursos Humanos\nOperadora de Trajes Españoles"
+    )
+    payload = {
+        "from":    "OTESA Nómina <nomina@trajesespanoles.mx>",
+        "to":      [email],
+        "subject": f"Recibo de Nómina - {rfc} - {titulo}",
+        "text":    texto,
+        "attachments": [{
+            "filename": nombre_archivo if nombre_archivo.lower().endswith(".pdf") else f"{nombre_archivo}.pdf",
+            "content":  base64.b64encode(pdf_bytes).decode("ascii"),
+        }],
+    }
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {resend_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return (resp.status == 200), f"HTTP {resp.status}"
+    except Exception as e:
+        return False, str(e)[:200]
 
 
 def obtener_empresa(empresa_id: str) -> dict | None:
@@ -472,6 +559,26 @@ with tab1:
     if uploaded_files:
         st.info(f"📄 {len(uploaded_files)} archivo(s) seleccionado(s)")
 
+        enviar_correo = st.checkbox(
+            "📧 Enviar cada recibo por correo al trabajador (PDF adjunto)",
+            value=False,
+            help="Se envía al correo registrado del trabajador. Si no tiene correo válido NO se envía; queda en la bitácora."
+        )
+        correo_prueba = ""
+        if enviar_correo:
+            correo_prueba = st.text_input(
+                "Modo prueba: enviar TODOS los correos solo a esta dirección (déjalo vacío para enviar a cada trabajador)",
+                value="",
+                placeholder="tu_correo@ejemplo.com"
+            ).strip()
+            if correo_prueba and not EMAIL_RE.match(correo_prueba):
+                st.error("El correo de prueba no tiene formato válido; no se enviará ningún correo.")
+                enviar_correo = False
+            elif correo_prueba:
+                st.warning(f"🧪 MODO PRUEBA: todos los correos irán a {correo_prueba}")
+            else:
+                st.warning("⚠️ Los correos irán a cada trabajador.")
+
         col_btn1, col_btn2 = st.columns([2, 1])
         with col_btn1:
             procesar = st.button("🚀 Procesar y Subir Recibos", type="primary")
@@ -563,6 +670,34 @@ with tab1:
                 if not ok:
                     estado_txt = f"❌ Error al crear recibo: {msg[:80]}"
 
+                # ── Envío por correo (opcional) ──
+                correo_txt = "—"
+                if ok and enviar_correo:
+                    recibo_id   = msg
+                    en_prueba   = bool(correo_prueba)
+                    tipo_log    = TIPO_ENVIO_PUBLICADO + ("_PRUEBA" if en_prueba else "")
+                    email_trab  = (usuario.get("email") or "").strip()
+                    destino     = correo_prueba if en_prueba else email_trab
+                    if not en_prueba and not email_trab:
+                        registrar_envio_log(empresa_id, usuario["id"], recibo_id, None, tipo_log,
+                                            "SIN_CORREO", "El trabajador no tiene correo")
+                        correo_txt = "⚠️ Sin correo"
+                    elif not EMAIL_RE.match(destino):
+                        registrar_envio_log(empresa_id, usuario["id"], recibo_id, destino, tipo_log,
+                                            "CORREO_INVALIDO", "Formato de correo inválido")
+                        correo_txt = "⚠️ Correo inválido"
+                    elif not en_prueba and ya_se_envio_publicado(recibo_id):
+                        correo_txt = "↩️ Ya enviado antes"
+                    else:
+                        ok_mail, det = enviar_recibo_resend(
+                            destino, usuario["nombre_completo"], datos["rfc"],
+                            titulo_recibo(datos), pdf_bytes, archivo.name
+                        )
+                        registrar_envio_log(empresa_id, usuario["id"], recibo_id, destino, tipo_log,
+                                            "EXITOSO" if ok_mail else "FALLIDO", det)
+                        correo_txt = "📧 Enviado" if ok_mail else f"❌ Falló: {det[:40]}"
+                        time.sleep(0.6)   # Resend: ~2 envíos/seg
+
                 resultados.append({
                     "Archivo":  archivo.name,
                     "Estado":   estado_txt,
@@ -571,6 +706,7 @@ with tab1:
                     "Semana":   datos["semana"],
                     "Período":  datos["periodo"],
                     "Monto":    f"${datos['monto']:,.2f}",
+                    "Correo":   correo_txt,
                 })
 
                 progress.progress((i + 1) / len(uploaded_files))
