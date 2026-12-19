@@ -23,6 +23,7 @@ import json
 import threading
 import time
 import urllib.request
+import urllib.parse
 import base64
 from datetime import datetime, date
 from pypdf import PdfReader
@@ -439,6 +440,23 @@ def subir_archivo_publicaciones(archivo_bytes: bytes, nombre_archivo: str, conte
 
 def es_imagen(url: str) -> bool:
     return any(url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"])
+
+
+BUCKET_DOCS_PERSONALES = "documentos-personales"
+
+
+def url_firmada_si_privado(url: str, segundos: int = 600) -> str:
+    """Los documentos personales viven en un bucket PRIVADO: se abren con un enlace
+    firmado temporal (10 min). Las URLs de otros buckets públicos se devuelven igual."""
+    marca = f"/object/public/{BUCKET_DOCS_PERSONALES}/"
+    if not url or marca not in url:
+        return url
+    path = urllib.parse.unquote(url.split(marca, 1)[1].split("?")[0])
+    try:
+        r = supabase.storage.from_(BUCKET_DOCS_PERSONALES).create_signed_url(path, segundos)
+        return r.get("signedURL") or r.get("signedUrl") or url
+    except Exception:
+        return url
 
 
 def obtener_areas(empresa_id: str) -> list:
@@ -1219,10 +1237,11 @@ with tab7:
                     with col1:
                         url = row["URL"]
                         if url:
+                            url_ver = url_firmada_si_privado(url)
                             if es_imagen(url):
-                                st.image(url, use_container_width=True)
+                                st.image(url_ver, use_container_width=True)
                             else:
-                                st.markdown(f"[📥 Abrir documento]({url})", unsafe_allow_html=True)
+                                st.markdown(f"[📥 Abrir documento]({url_ver})", unsafe_allow_html=True)
                         else:
                             st.warning("Sin archivo adjunto")
         else:
