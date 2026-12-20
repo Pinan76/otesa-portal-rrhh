@@ -357,12 +357,19 @@ def enviar_recibo_resend(email: str, nombre: str, rfc: str, titulo: str,
     req = urllib.request.Request(
         "https://api.resend.com/emails",
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {resend_key}"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {resend_key}",
+                 "User-Agent": "OTESA-Nomina-Portal/1.0"},
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return (resp.status == 200), f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        try:
+            cuerpo = e.read().decode("utf-8", "ignore")[:150]
+        except Exception:
+            cuerpo = ""
+        return False, f"HTTP {e.code} {cuerpo}"
     except Exception as e:
         return False, str(e)[:200]
 
