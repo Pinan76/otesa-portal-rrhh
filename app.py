@@ -28,6 +28,7 @@ import base64
 from datetime import datetime, date
 from pypdf import PdfReader
 from supabase import create_client, Client
+from encuesta_pdf import generar_pdf_encuesta
 
 # ==========================================
 # HEARTBEAT — mantiene la app despierta
@@ -1109,7 +1110,7 @@ with tab6:
 
     try:
         resp_encuestas = supabase.table("publicaciones") \
-            .select("id, titulo, contenido, fecha_limite, activo") \
+            .select("id, titulo, contenido, opciones, fecha_limite, activo, created_at, area_destino") \
             .eq("empresa_id", empresa_id) \
             .eq("tipo", "ENCUESTA") \
             .order("created_at", desc=True) \
@@ -1125,7 +1126,7 @@ with tab6:
                         st.caption(f"Fecha límite: {fecha_lim[:10]}")
 
                     resp_votos = supabase.table("votos") \
-                        .select("opcion_elegida, area, created_at, usuarios(nombre_completo, rfc_empleado)") \
+                        .select("usuario_id, opcion_elegida, area, created_at, usuarios(nombre_completo, rfc_empleado)") \
                         .eq("publicacion_id", encuesta["id"]) \
                         .execute()
 
@@ -1168,6 +1169,36 @@ with tab6:
                             use_container_width=True,
                             hide_index=True
                         )
+
+                        st.divider()
+                        st.markdown("**📄 Acta en PDF (para el Sindicato)**")
+                        st.caption("Incluye la encuesta, totales, la respuesta de cada trabajador, huella digital "
+                                   "SHA-256 y espacio de firmas. Si la encuesta sigue abierta, el acta se marca como parcial.")
+                        incluir_rfc_pdf = st.checkbox("Incluir el RFC de cada trabajador",
+                                                      value=False, key=f"rfc_pdf_{encuesta['id']}")
+                        if st.button("📄 Generar acta PDF", key=f"pdf_{encuesta['id']}"):
+                            try:
+                                q_univ = supabase.table("usuarios").select("id", count="exact") \
+                                    .eq("empresa_id", empresa_id).ilike("estado", "ACTIVO")
+                                if encuesta.get("area_destino"):
+                                    q_univ = q_univ.eq("area", encuesta["area_destino"])
+                                universo = q_univ.execute().count
+                                pdf_acta = generar_pdf_encuesta(
+                                    encuesta, resp_votos.data, nombre_empresa,
+                                    universo=universo, incluir_rfc=incluir_rfc_pdf,
+                                    generado_por="Portal RRHH"
+                                )
+                                st.session_state[f"acta_{encuesta['id']}"] = pdf_acta
+                            except Exception as e_pdf:
+                                st.error(f"No se pudo generar el acta: {e_pdf}")
+                        if st.session_state.get(f"acta_{encuesta['id']}"):
+                            st.download_button(
+                                "⬇️ Descargar acta PDF",
+                                data=st.session_state[f"acta_{encuesta['id']}"],
+                                file_name=f"Acta_encuesta_{encuesta['id'][:8]}.pdf",
+                                mime="application/pdf",
+                                key=f"dl_{encuesta['id']}",
+                            )
                     else:
                         st.info("Sin votos registrados aún.")
         else:
@@ -1500,11 +1531,20 @@ with tab8:
                                     st.error("❌ Error al reenviar")
                         with col_c:
                             if st.button("🗑️ Eliminar", key=f"del_{pub['id']}"):
-                                # Primero eliminar votos asociados (evita FK constraint)
-                                supabase.table("votos").delete().eq("publicacion_id", pub["id"]).execute()
-                                # Luego eliminar la publicación
-                                supabase.table("publicaciones").delete().eq("id", pub["id"]).execute()
-                                st.rerun()
+                                n_votos = 0
+                                if tipo == "ENCUESTA":
+                                    n_votos = supabase.table("votos").select("id", count="exact") \
+                                        .eq("publicacion_id", pub["id"]).execute().count or 0
+                                if n_votos > 0:
+                                    # Las respuestas son evidencia: no se borran junto con la encuesta
+                                    st.error(f"🔒 Esta encuesta tiene {n_votos} respuesta(s) y no se puede eliminar. "
+                                             "Descarga el acta PDF en la pestaña 🗳️ Encuestas y usa 🔴 Desactivar.")
+                                else:
+                                    # Primero eliminar votos asociados (evita FK constraint)
+                                    supabase.table("votos").delete().eq("publicacion_id", pub["id"]).execute()
+                                    # Luego eliminar la publicación
+                                    supabase.table("publicaciones").delete().eq("id", pub["id"]).execute()
+                                    st.rerun()
             else:
                 st.info("No hay publicaciones registradas.")
         except Exception as e:
