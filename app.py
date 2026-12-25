@@ -31,10 +31,21 @@ from supabase import create_client, Client
 from encuesta_pdf import generar_pdf_encuesta
 
 # ==========================================
-# NOTA: el heartbeat interno se quitó (no contaba como tráfico y creaba un
-# hilo nuevo en cada ejecución). La app se mantiene despierta desde fuera:
-# .github/workflows/keep-alive.yml + scripts/keep_alive.py (navegador real).
+# HEARTBEAT — mantiene la app despierta
 # ==========================================
+def _heartbeat():
+    while True:
+        time.sleep(300)
+        try:
+            urllib.request.urlopen(
+                "https://otesa-app-rrhh-ojgssfmvavqwddbdtkt7ut.streamlit.app",
+                timeout=10
+            )
+        except:
+            pass
+
+_hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+_hb_thread.start()
 
 # ==========================================
 # CONFIGURACIÓN
