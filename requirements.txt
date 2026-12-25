@@ -1,7 +1,8 @@
-streamlit>=1.35.0
-supabase>=2.5.0
-pypdf>=4.3.1
-pandas>=2.2.2
-openpyxl>=3.1.2
-
-reportlab>=4.0
+# Versiones fijadas a las que corren hoy en Streamlit Cloud (Python 3.14.11, 25-dic-2026).
+# Así un redespliegue no cambia librerías por sorpresa. Para actualizar: cambiar aquí a propósito.
+streamlit==1.69.0
+supabase==2.34.3
+pypdf==7.4.2
+pandas==3.1.2
+openpyxl==3.1.5
+reportlab==5.2.0
