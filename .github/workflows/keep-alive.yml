@@ -1,0 +1,41 @@
+name: Mantener despierta la app de Streamlit
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # cada 6 horas (la app duerme tras 12 h sin tráfico)
+  workflow_dispatch:          # permite correrlo a mano desde la pestaña Actions
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+jobs:
+  visitar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar Playwright y Chromium
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visitar la app (despertarla si hace falta)
+        run: python scripts/keep_alive.py
+
+      - name: Guardar captura si falló
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-alive-error
+          path: keep_alive_error.png
+          if-no-files-found: ignore
